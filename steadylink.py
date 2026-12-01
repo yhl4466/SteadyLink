@@ -1262,6 +1262,13 @@ class App:
             return
         self.testing = True
         self._set_test_buttons(False)
+        # 先清空旧的延迟，避免测速失败/中断时仍显示上次的「通」
+        for i in indexes:
+            if 0 <= i < len(self.nodes):
+                self.nodes[i]['lat'] = None
+                self.nodes[i]['tested_at'] = None
+                self.nodes[i].pop('test_err', None)
+        self.refresh()
         self.log(f'开始测速 {len(indexes)} 个节点 ...')
 
         def run():
@@ -1273,6 +1280,7 @@ class App:
                         pairs.append((i, p))
                 results = core.test_nodes([p for _, p in pairs])
                 ok = 0
+                fails = []
                 for k, (i, p) in enumerate(pairs):
                     r = results.get(k, {})
                     n = self.nodes[i]
@@ -1280,8 +1288,13 @@ class App:
                     n['tested_at'] = time.time()
                     if r.get('ok'):
                         ok += 1
+                    else:
+                        n['test_err'] = r.get('err') or '未知'
+                        fails.append(f"{n.get('remark', '?')[:14]}:{n['test_err'][:24]}")
                 self.save()
-                self.log(f'测速完成：{ok}/{len(pairs)} 可用（可点表头按延迟/状态排序）')
+                self.refresh()
+                extra = ('；失败：' + '，'.join(fails[:3])) if fails else ''
+                self.log(f'测速完成：{ok}/{len(pairs)} 可用{extra}')
             except Exception as e:
                 self.log(f'测速出错: {e}')
             finally:

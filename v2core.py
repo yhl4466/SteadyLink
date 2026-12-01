@@ -626,17 +626,38 @@ def health(http_port):
 
 
 def _probe(port, url, timeout):
+    """通过本地代理端口请求 204 检测点；只接受真正的 204，避免被劫持/门户页骗过。"""
     px = f'http://127.0.0.1:{port}'
     op = urllib.request.build_opener(urllib.request.ProxyHandler({'http': px, 'https': px}))
     t0 = time.time()
     try:
         r = op.open(url, timeout=timeout)
-        r.read(5)
-        if r.status in (200, 204):
+        body = r.read(64)
+        if r.status == 204:
             return round((time.time() - t0) * 1000), None
-        return None, f'http{r.status}'
+        return None, f'http{r.status}/body{len(body or b"")}'
     except Exception as e:
         return None, type(e).__name__
+
+
+def _port_owner_map():
+    """用 netstat 解析本机监听端口的所属 PID，用于识别端口被其它程序占用。"""
+    owners = {}
+    try:
+        r = subprocess.run(['netstat', '-ano', '-p', 'tcp'], capture_output=True, text=True,
+                           timeout=15, creationflags=CREATE, errors='replace')
+        for line in (r.stdout or '').splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[0].upper() == 'TCP' and parts[3].upper() == 'LISTENING':
+                local = parts[1]
+                if ':' in local:
+                    try:
+                        owners[int(local.rsplit(':', 1)[1])] = int(parts[4])
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return owners
 
 
 def _run_batch(nodes):
@@ -652,7 +673,13 @@ def _run_batch(nodes):
             return None
         outbounds.append(ob)
         rules.append({'type': 'field', 'inboundTag': [f'in{i}'], 'outboundTag': f'out{i}'})
-    cfg = {'log': {'loglevel': 'none'}, 'inbounds': inbounds, 'outbounds': outbounds,
+    access = os.path.join(CFG_DIR, f'test_{os.getpid()}_{threading.get_ident()}.log')
+    try:
+        open(access, 'w', encoding='utf-8').close()
+    except Exception:
+        pass
+    cfg = {'log': {'loglevel': 'warning', 'access': access},
+           'inbounds': inbounds, 'outbounds': outbounds,
            'routing': {'rules': rules}}
     p = os.path.join(CFG_DIR, f'test_{os.getpid()}_{threading.get_ident()}.json')
     json.dump(cfg, open(p, 'w', encoding='utf-8'), ensure_ascii=False)
@@ -673,7 +700,14 @@ def _run_batch(nodes):
         if len(pending) > max(2, m // 4) or proc.poll() is not None:
             return None
 
+        # 端口必须属于本次启动的 xray 进程，否则可能探测到别的本地代理
+        owners = _port_owner_map()
+        foreign = {i for i, pt in enumerate(ports)
+                   if owners.get(pt) not in (None, proc.pid)}
+
         def one(i):
+            if i in foreign:
+                return {'ok': False, 'lat': None, 'err': 'port_conflict'}
             lat, e1 = _probe(ports[i], T1, 3.0)
             if lat is not None:
                 return {'ok': True, 'lat': lat, 'err': None}
@@ -683,7 +717,27 @@ def _run_batch(nodes):
             return {'ok': False, 'lat': None, 'err': f'{e1}/{e2}'}
 
         with cf.ThreadPoolExecutor(max_workers=min(200, m)) as ex:
-            return list(ex.map(one, range(m)))
+            results = list(ex.map(one, range(m)))
+
+        # 路由校验：访问日志里必须出现该节点自己的 in/out 标签，否则不算通
+        try:
+            time.sleep(0.2)
+            logtxt = ''
+            try:
+                with open(access, encoding='utf-8', errors='replace') as f:
+                    logtxt = f.read()
+            except Exception:
+                pass
+            for i, r in enumerate(results):
+                if not r.get('ok'):
+                    continue
+                if (f'[in{i} -> out{i}]' not in logtxt
+                        and f'[in{i} >> out{i}]' not in logtxt):
+                    results[i] = {'ok': False, 'lat': None,
+                                  'err': 'no_route_log(可能端口被其它程序占用)'}
+        except Exception:
+            pass
+        return results
     finally:
         try:
             proc.kill()
@@ -692,6 +746,10 @@ def _run_batch(nodes):
             pass
         try:
             os.unlink(p)
+        except Exception:
+            pass
+        try:
+            os.unlink(access)
         except Exception:
             pass
 
